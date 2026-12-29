@@ -58,8 +58,27 @@ test("mermaid: unsupported or invalid source falls back to the code block", () =
 	assert.ok(broken.includes("this is not mermaid"));
 });
 
-test("mermaid: too narrow for the diagram falls back to code", () => {
-	const text = render(fence("graph LR\n  A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta]"), 20).join("\n");
+test("mermaid: horizontal flowchart too wide for terminal falls back to TD", () => {
+	const src = "flowchart LR\n  A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta]";
+	const lines = render(fence(src), 20);
+	const text = lines.join("\n");
+	assert.ok(!text.includes("flowchart LR"), "should render diagram instead of falling back to code");
+	for (const label of ["Alpha", "Beta", "Gamma", "Delta"]) assert.ok(text.includes(label), label);
+	assert.match(text, /▼/);
+	for (const line of lines) assert.ok(visibleWidth(line) <= 20, line);
+});
+
+test("mermaid: graph RL with comment header falls back to TD when too wide", () => {
+	const src = "%% header comment\ngraph RL\n  A[舊安裝設定] --> B[移除舊套件] --> C[重新安裝完成]";
+	const lines = render(fence(src), 24);
+	const text = lines.join("\n");
+	assert.ok(!text.includes("graph RL"));
+	for (const label of ["舊安裝設定", "移除舊套件", "重新安裝完成"]) assert.ok(text.includes(label), label);
+	for (const line of lines) assert.ok(visibleWidth(line) <= 24, line);
+});
+
+test("mermaid: too narrow even after TD fallback falls back to code", () => {
+	const text = render(fence("graph LR\n  A[AlphaVeryLongLabel] --> B[Beta]"), 15).join("\n");
 	assert.ok(text.includes("graph LR"));
 });
 

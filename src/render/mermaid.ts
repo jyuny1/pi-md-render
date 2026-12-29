@@ -216,9 +216,59 @@ export function mermaidPendingNote(): string {
 	return "";
 }
 
+/** Rewrite a horizontal flowchart/graph header (LR/RL) to TD, or undefined if not applicable. */
+function toTopDown(source: string): string | undefined {
+	let changed = false;
+	const lines = source.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const trimmed = lines[i]!.trim();
+		if (!trimmed || trimmed.startsWith("%%")) continue;
+		const rewritten = lines[i]!.replace(
+			/^(\s*(?:flowchart|graph)\s+)(?:LR|RL)(\b.*)$/i,
+			(_, prefix: string, rest: string) => {
+				changed = true;
+				return `${prefix}TD${rest}`;
+			},
+		);
+		if (changed) {
+			lines[i] = rewritten;
+			return lines.join("\n");
+		}
+		break;
+	}
+	return undefined;
+}
+
+function tryRender(text: string, wide: string[], ctx: RenderContext): { lines?: string[]; tooWide: boolean } {
+	let tooWide = false;
+	for (const layout of LAYOUTS) {
+		let art: string;
+		try {
+			art = renderAscii!(text, { colorMode: "none", ...layout });
+		} catch {
+			return { tooWide: false };
+		}
+		const lines = restoreWide(art, wide)
+			.split("\n")
+			.map((l) => l.replace(/\s+$/, ""));
+		while (lines.length > 0 && lines[0] === "") lines.shift();
+		while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+		if (lines.length === 0) return { tooWide: false };
+		const widest = Math.max(...lines.map(visibleWidth));
+		if (widest > ctx.width) {
+			tooWide = true;
+			continue;
+		}
+		const left = " ".repeat(Math.floor((ctx.width - widest) / 2));
+		return { lines: lines.map((l) => (l ? left + colorize(l, ctx) : "")), tooWide: false };
+	}
+	return { tooWide };
+}
+
 /**
  * Diagram lines for a mermaid block, or undefined to render it as code
  * (disabled, library not loaded yet, unsupported/invalid source, too wide).
+ * Horizontal flowcharts (LR/RL) that exceed the terminal width retry as TD.
  */
 export function renderMermaid(source: string, ctx: RenderContext): string[] | undefined {
 	if (!state.mermaid) return undefined;
@@ -227,23 +277,11 @@ export function renderMermaid(source: string, ctx: RenderContext): string[] | un
 		return undefined;
 	}
 	const { text, wide } = protectWide(source);
-	for (const layout of LAYOUTS) {
-		let art: string;
-		try {
-			art = renderAscii(text, { colorMode: "none", ...layout });
-		} catch {
-			return undefined;
-		}
-		const lines = restoreWide(art, wide)
-			.split("\n")
-			.map((l) => l.replace(/\s+$/, ""));
-		while (lines.length > 0 && lines[0] === "") lines.shift();
-		while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-		if (lines.length === 0) return undefined;
-		const widest = Math.max(...lines.map(visibleWidth));
-		if (widest > ctx.width) continue;
-		const left = " ".repeat(Math.floor((ctx.width - widest) / 2));
-		return lines.map((l) => (l ? left + colorize(l, ctx) : ""));
+	const first = tryRender(text, wide, ctx);
+	if (first.lines) return first.lines;
+	if (first.tooWide) {
+		const td = toTopDown(text);
+		if (td) return tryRender(td, wide, ctx).lines;
 	}
 	return undefined;
 }
