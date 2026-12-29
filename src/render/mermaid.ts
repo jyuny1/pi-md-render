@@ -216,25 +216,34 @@ export function mermaidPendingNote(): string {
 	return "";
 }
 
-/** Rewrite a horizontal flowchart/graph header (LR/RL) to TD, or undefined if not applicable. */
-function toTopDown(source: string): string | undefined {
-	let changed = false;
+const TOP_DOWN_HEADER = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)(?=\s|;|$)/i;
+
+/** Rewrite a top-level horizontal flowchart/graph header (LR/RL) to TD, or undefined if not applicable. */
+export function toTopDown(source: string): string | undefined {
 	const lines = source.split("\n");
-	for (let i = 0; i < lines.length; i++) {
+	let i = 0;
+	while (i < lines.length && lines[i]!.trim() === "") i++;
+	if (i < lines.length && lines[i]!.trim() === "---") {
+		i++;
+		while (i < lines.length && lines[i]!.trim() !== "---") i++;
+		if (i < lines.length) i++;
+	}
+	let inDirective = false;
+	for (; i < lines.length; i++) {
 		const trimmed = lines[i]!.trim();
-		if (!trimmed || trimmed.startsWith("%%")) continue;
-		const rewritten = lines[i]!.replace(
-			/^(\s*(?:flowchart|graph)\s+)(?:LR|RL)(\b.*)$/i,
-			(_, prefix: string, rest: string) => {
-				changed = true;
-				return `${prefix}TD${rest}`;
-			},
-		);
-		if (changed) {
-			lines[i] = rewritten;
-			return lines.join("\n");
+		if (inDirective) {
+			if (trimmed.includes("}%%")) inDirective = false;
+			continue;
 		}
-		break;
+		if (trimmed === "") continue;
+		if (trimmed.startsWith("%%{")) {
+			if (!trimmed.includes("}%%")) inDirective = true;
+			continue;
+		}
+		if (trimmed.startsWith("%%")) continue;
+		if (!TOP_DOWN_HEADER.test(lines[i]!)) return undefined;
+		lines[i] = lines[i]!.replace(TOP_DOWN_HEADER, "$1TD");
+		return lines.join("\n");
 	}
 	return undefined;
 }
