@@ -33,6 +33,9 @@ test("image mode: placeholders in kitty/Ghostty, direct placements elsewhere, ov
 	assert.equal(imageMode({ TERM_PROGRAM: "WarpTerminal" }, true), "direct");
 	assert.equal(imageMode({ TERM_PROGRAM: "Apple_Terminal" }, false), "off");
 	assert.equal(imageMode({ TERM_PROGRAM: "WezTerm", TMUX: "/tmp/x" }, true), "off");
+	assert.equal(imageMode({ TERM_PROGRAM: "ghostty", ZELLIJ: "0" }, true), "direct");
+	assert.equal(imageMode({ TERM_PROGRAM: "ghostty", ZELLIJ_SESSION_NAME: "main" }, true), "direct");
+	assert.equal(imageMode({ TERM_PROGRAM: "ghostty", ZELLIJ: "0", PI_BETTER_RENDER_PLACEHOLDERS: "1" }, true), "placeholder");
 	assert.equal(imageMode({ TERM_PROGRAM: "WezTerm", PI_BETTER_RENDER_PLACEHOLDERS: "1" }, true), "placeholder");
 	assert.equal(imageMode({ TERM_PROGRAM: "ghostty", PI_BETTER_RENDER_PLACEHOLDERS: "0" }, true), "off");
 	assert.equal(imageMode({ PI_BETTER_RENDER_IMAGES: "direct" }, false), "direct");
@@ -164,6 +167,57 @@ test("direct mode through the frame hook", () => {
 	terminal.write(`a ${placeholderRows(ID, 3, 1)[0]} b`);
 	assert.equal(placements(written.join("")).length, 1);
 	uninstall();
+});
+
+test("direct mode: clearing a row deletes only placements drawn on that row", () => {
+	fresh();
+	registerImage(ID, "QUJD", 3, 1);
+	const line = placeholderRows(ID, 3, 1)[0]!;
+	const rewrite = createDirectRewriter();
+	// Frame 1: place the same formula on rows 5 and 8.
+	const f1 = rewrite(`\x1b[5;1H\x1b[2Ka ${line}\x1b[8;1H\x1b[2Kb ${line}`);
+	assert.ok(!f1.includes("a=d"), "nothing to delete on first draw");
+	assert.ok(f1.includes(`i=${ID},p=1,`), "row 5 gets placement id 1");
+	assert.ok(f1.includes(`i=${ID},p=2,`), "row 8 gets placement id 2");
+
+	// Frame 2: overwrite row 5 with plain text; row 8 is untouched.
+	const f2 = rewrite("\x1b[5;1H\x1b[2Kplain status text");
+	assert.ok(f2.includes(`\x1b_Ga=d,d=i,i=${ID},p=1,q=2\x1b\\`), "row 5 placement deleted");
+	assert.ok(!f2.includes(`p=2`), "row 8 placement stays untouched");
+
+	// Frame 3: clearing row 5 again emits no redundant delete.
+	const f3 = rewrite("\x1b[5;1H\x1b[2Kother text");
+	assert.ok(!f3.includes("a=d"), "no redundant delete after row was cleared");
+
+	// Frame 4: moving row 8 formula up to row 4 deletes row 8 placement and re-places on row 4 without re-uploading.
+	const f4 = rewrite(`\x1b[4;1H\x1b[2Kb ${line}\x1b[8;1H\x1b[2Kstatus`);
+	assert.ok(!f4.includes("a=t"), "image data retained across d=i placement delete");
+	assert.ok(f4.includes(`\x1b_Ga=d,d=i,i=${ID},p=2,q=2\x1b\\`), "old row 8 placement deleted");
+	assert.ok(f4.includes(`i=${ID},p=3,`), "new row 4 placement created");
+});
+
+test("direct mode: row placements survive /reload reinstall of installFrameHook", () => {
+	forgetImages();
+	registerImage(ID, "QUJD", 3, 1);
+	const line = placeholderRows(ID, 3, 1)[0]!;
+	const written: string[] = [];
+	const terminal = { write: (d: string) => void written.push(d) };
+	const uninstall1 = installFrameHook(terminal, "direct");
+	terminal.write(`\x1b[12;1H\x1b[2Kold ${line}`);
+	const match = /a=p,q=2,i=(\d+),p=(\d+),/.exec(written.join(""));
+	assert.ok(match, "placement emitted before reload");
+	const [, id, p] = match!;
+	uninstall1();
+
+	// Simulate /reload: reinstall frame hook without forgetting images.
+	written.length = 0;
+	const uninstall2 = installFrameHook(terminal, "direct");
+	terminal.write("\x1b[12;1H\x1b[2Kblank after reload");
+	assert.ok(
+		written.join("").includes(`\x1b_Ga=d,d=i,i=${id},p=${p},q=2\x1b\\`),
+		"clearing row 12 after reload deletes pre-reload placement",
+	);
+	uninstall2();
 });
 
 test("Orca Kitty alt-screen patch scopes WEZTERM_PANE to doRender without leaking to child env", () => {

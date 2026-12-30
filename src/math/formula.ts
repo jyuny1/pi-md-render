@@ -11,7 +11,7 @@ import type { MathRenderer } from "../render/context.ts";
 import { bumpVersion, requestRender, state } from "../state.ts";
 import { allocateId, imageMode, MAX_PLACEHOLDER_CELLS, registerImage, placeholderRows } from "./kitty.ts";
 import { FontPendingError } from "./cjk-font.ts";
-import { centeredCanvas, MathError, mathjaxReady, type Raster, rasterize, rasterizeSvg } from "./mathjax.ts";
+import { centeredCanvas, DEFAULT_EX_TO_CELL, MathError, mathjaxReady, type Raster, rasterize, rasterizeSvg } from "./mathjax.ts";
 import { detectTexBackend } from "./tex-backend.ts";
 
 interface Placed extends Raster {
@@ -80,8 +80,8 @@ function requestTex(tex: string, display: boolean, color: string, cellHeight: nu
 	const key = texKey(tex, display, color);
 	if (texResults.has(key)) return;
 	texResults.set(key, "pending");
-	// 12pt Computer Modern: 1ex ≈ 5.16pt. Aim for 1ex ≈ 0.5 cell height, at 2× for crispness.
-	const dpi = ((0.5 * cellHeight * 2) * 72.27) / 5.16;
+	// 12pt Computer Modern: 1ex ≈ 5.16pt. Match DEFAULT_EX_TO_CELL * mathScale, at 2× for crispness.
+	const dpi = ((DEFAULT_EX_TO_CELL * state.mathScale * cellHeight * 2) * 72.27) / 5.16;
 	enqueue(async () => {
 		try {
 			const png = await backend.render(tex, display, color, dpi);
@@ -164,12 +164,13 @@ export function createMathRenderer(getColor: () => string): MathRenderer {
 		const color = getColor();
 		const cell = getCellDimensions();
 		const columns = Math.min(maxColumns, MAX_PLACEHOLDER_CELLS);
-		const key = `${display ? "D" : "I"}\0${columns}\0${maxRows}\0${cell.widthPx}x${cell.heightPx}\0${color}\0${tex}`;
+		const exToCell = (DEFAULT_EX_TO_CELL * state.mathScale).toFixed(3);
+		const key = `${display ? "D" : "I"}\0${columns}\0${maxRows}\0${cell.widthPx}x${cell.heightPx}\0${exToCell}\0${color}\0${tex}`;
 		let entry = rasters.get(key);
 		if (!entry) {
 			const started = performance.now();
 			try {
-				const raster = rasterize({ tex, display, color, cellWidth: cell.widthPx, cellHeight: cell.heightPx, maxColumns: columns, maxRows, fitRows: !display });
+				const raster = rasterize({ tex, display, color, cellWidth: cell.widthPx, cellHeight: cell.heightPx, maxColumns: columns, maxRows, fitRows: !display, scale: state.mathScale });
 				entry = remember(key, { ...raster, id: allocateId() });
 				mathStats.rendered++;
 			} catch (error) {
@@ -190,7 +191,7 @@ export function createMathRenderer(getColor: () => string): MathRenderer {
 
 	return {
 		get key() {
-			return `${state.math}|${mathjaxReady() ? 1 : 0}|${imageMode()}|${getColor()}|${getCellDimensions().widthPx}x${getCellDimensions().heightPx}`;
+			return `${state.math}|${(DEFAULT_EX_TO_CELL * state.mathScale).toFixed(3)}|${mathjaxReady() ? 1 : 0}|${imageMode()}|${getColor()}|${getCellDimensions().widthPx}x${getCellDimensions().heightPx}`;
 		},
 		inline(tex, _display, streaming) {
 			if (!active(streaming)) return undefined;

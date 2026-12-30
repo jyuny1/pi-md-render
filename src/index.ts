@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, copyToClipboard, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { textFontStatus } from "./math/cjk-font.ts";
 import { createMathRenderer, mathStats, clearFormulaCache, consumeDeferredMathFormulas } from "./math/formula.ts";
-import { type AltScreenTarget, deleteImages, forgetImages, imageMode, installFrameHook, installOrcaAltScreenPatch } from "./math/kitty.ts";
+import { type AltScreenTarget, deleteImages, forgetImages, imageMode, installFrameHook, installOrcaAltScreenPatch, needsDirectPlacementReset } from "./math/kitty.ts";
 import { loadMathJax, mathjaxBundled, mathjaxError, mathjaxReady } from "./math/mathjax.ts";
 import { detectTexBackend } from "./math/tex-backend.ts";
 import { applyPatch, type PatchHandle } from "./patch.ts";
@@ -23,7 +23,7 @@ import { createCodemodeToolRendererResolver } from "./render/codemode.ts";
 import { createDiffToolRendererResolver } from "./render/diff.ts";
 import { createShellToolRendererResolver } from "./render/shell.ts";
 import { containsRenderArtifacts, sanitizeMessages } from "./sanitize.ts";
-import { bumpVersion, type MathMode, normalizeDiffStyle, saveDiffStyle, setRenderRequester, state } from "./state.ts";
+import { bumpVersion, type MathMode, normalizeDiffStyle, normalizeMathScale, saveDiffStyle, saveMathScale, setRenderRequester, state } from "./state.ts";
 import { createStyle, plainStyle, type Style } from "./style.ts";
 
 /**
@@ -54,7 +54,7 @@ function statusText(patchError?: string): string {
 	const avg = mathStats.rendered > 0 ? (mathStats.totalMs / mathStats.rendered).toFixed(1) : "–";
 	const richStatus = patchError ? `incompatible (${patchError})` : state.enabled ? "on" : "off";
 	return [
-		`rich markdown: ${richStatus}   math: ${state.math}   line numbers: ${state.lineNumbers ? "on" : "off"}   mermaid: ${state.mermaid ? "on" : "off"}   shell: ${state.shell ? "on" : "off"}   diff: ${state.diffStyle}`,
+		`rich markdown: ${richStatus}   math: ${state.math} (scale ${state.mathScale})   line numbers: ${state.lineNumbers ? "on" : "off"}   mermaid: ${state.mermaid ? "on" : "off"}   shell: ${state.shell ? "on" : "off"}   diff: ${state.diffStyle}`,
 		`math engine: ${mathjaxReady() ? `MathJax${mathjaxBundled() ? " (bundled)" : ""} + resvg` : mathjaxError() ? `unavailable (${mathjaxError()})` : "loading…"}`,
 		`TeX fallback: ${tex ? tex.name : "none"}   images: ${imageStatus()}`,
 		`text fonts: ${textFontStatus()}`,
@@ -86,6 +86,7 @@ const COMMANDS = [
 	{ value: "math:streaming", label: "math:streaming", description: "Render formulas as images while streaming" },
 	{ value: "math:final", label: "math:final", description: "Render formulas as images after the message ends" },
 	{ value: "math:off", label: "math:off", description: "Never render formulas as images" },
+	{ value: "scale:1", label: "scale:<0.5-1.5>", description: "Adjust LaTeX formula size relative to terminal font (default 1)" },
 	{ value: "lines", label: "lines", description: "Toggle code block line numbers" },
 	{ value: "mermaid", label: "mermaid", description: "Toggle drawing mermaid blocks as diagrams" },
 	{ value: "shell", label: "shell", description: "Toggle rich color rendering for bash/powershell/codemode tool cards" },
@@ -209,13 +210,14 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 		}
 		ui = ctx.ui;
 		lastStyle = currentStyle();
+		const resetDirect = needsDirectPlacementReset();
 		captureTui(ctx);
 		const alreadyPatched = Boolean(releasePatch && activePatch?.installed && activePatch.isActive());
 		const handle = alreadyPatched ? activePatch! : installMarkdownPatch();
 		if (!handle.installed && handle.reason) {
 			ctx.ui.notify(`pi-better-render disabled: ${handle.reason}`, "warning");
 		}
-		if (!alreadyPatched) {
+		if (!alreadyPatched || resetDirect) {
 			refreshAll();
 		} else {
 			refreshMarkdownOnly();
@@ -279,6 +281,14 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 					return;
 				}
 				state.math = mode;
+				} else if (arg.startsWith("scale:")) {
+					const nextScale = normalizeMathScale(arg.slice(6));
+					if (nextScale === undefined) {
+						ctx.ui.notify(`Invalid scale "${arg.slice(6)}". Use a number from 0.5 to 1.5 (e.g. scale:0.9, scale:1).`, "error");
+						return;
+					}
+					state.mathScale = nextScale;
+					saveMathScale(nextScale);
 			} else if (arg.startsWith("diff:")) {
 				const diffStyle = normalizeDiffStyle(arg.slice(5));
 				if (!diffStyle) {

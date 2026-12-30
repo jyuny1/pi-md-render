@@ -72,7 +72,8 @@ const PLACEMENT = 1;
 export function placeholderTerminal(env: NodeJS.ProcessEnv = process.env): boolean {
 	if (env.PI_BETTER_RENDER_PLACEHOLDERS === "1") return true;
 	if (env.PI_BETTER_RENDER_PLACEHOLDERS === "0") return false;
-	if (env.TMUX || env.STY) return false;
+	// Zellij implements Kitty graphics direct placements (0.45+) but rejects U=1 Unicode placeholders.
+	if (env.TMUX || env.STY || env.ZELLIJ || env.ZELLIJ_SESSION_NAME) return false;
 	const program = env.TERM_PROGRAM?.toLowerCase() ?? "";
 	const term = env.TERM?.toLowerCase() ?? "";
 	return Boolean(
@@ -181,11 +182,22 @@ const ID_MIN = 0x100000;
 const ID_MAX = 0xfffff0;
 const randomBase = () => ID_MIN + Math.floor(Math.random() * (ID_MAX - ID_MIN));
 
+interface DirectState {
+	cursorRow: number;
+	nextPlacementId: number;
+	rowPlacements: Map<number, Array<{ id: number; p: number }>>;
+}
+
+function createDirectState(): DirectState {
+	return { cursorRow: 1, nextPlacementId: 1, rowPlacements: new Map() };
+}
+
 interface SharedKittyStore {
 	registry: Map<number, ImageData>;
 	sent: Set<number>;
 	placed: Set<number>;
 	nextId: number;
+	direct?: DirectState;
 }
 
 const KITTY_STORE_KEY = Symbol.for("pi-better-render.kitty-store");
@@ -305,10 +317,28 @@ const MAX_PENDING = 1 << 20;
  * through. Escape sequences and placeholder cells split across writes are
  * held back until they are complete. Exported for tests.
  */
-export function createDirectRewriter(): (chunk: string) => string {
+export function createDirectRewriter(directState: DirectState = createDirectState()): (chunk: string) => string {
 	let pending = "";
 	/** Image id of the current truecolor foreground, if any. */
 	let fg: number | undefined;
+	const rowPlacements = directState.rowPlacements;
+
+	const clearRowPlacements = (row: number): string => {
+		const list = rowPlacements.get(row);
+		if (!list || list.length === 0) return "";
+		rowPlacements.delete(row);
+		let del = "";
+		for (const item of list) del += `\x1b_Ga=d,d=i,i=${item.id},p=${item.p},q=2\x1b\\`;
+		return del;
+	};
+
+	const dropImagePlacements = (id: number): void => {
+		for (const [row, list] of rowPlacements) {
+			const kept = list.filter((item) => item.id !== id);
+			if (kept.length === 0) rowPlacements.delete(row);
+			else if (kept.length !== list.length) rowPlacements.set(row, kept);
+		}
+	};
 
 	return (chunk) => {
 		const text = pending + chunk;
@@ -337,12 +367,24 @@ export function createDirectRewriter(): (chunk: string) => string {
 				const y = Math.round(runRow * sh);
 				const w = Math.round((runStart + runLength) * sw) - x;
 				const h = Math.round((runRow + 1) * sh) - y;
+				const p = directState.nextPlacementId;
+				directState.nextPlacementId = directState.nextPlacementId >= 0x7fffffff ? 1 : directState.nextPlacementId + 1;
 				// Erase the cells (old text), place the slice there without moving the cursor, step over it.
 				// Printing spaces instead would erase the image again in terminals that attach it to cells.
 				out +=
 					`\x1b[${runLength}X` +
-					`\x1b_Ga=p,q=2,i=${runId},C=1,x=${x},y=${y},w=${w},h=${h},c=${runLength},r=1\x1b\\` +
+					`\x1b_Ga=p,q=2,i=${runId},p=${p},C=1,x=${x},y=${y},w=${w},h=${h},c=${runLength},r=1\x1b\\` +
 					`\x1b[${runLength}C`;
+				let rowList = rowPlacements.get(directState.cursorRow);
+				if (!rowList) {
+					if (rowPlacements.size >= REGISTRY_LIMIT) {
+						const oldest = rowPlacements.keys().next().value;
+						if (oldest !== undefined) rowPlacements.delete(oldest);
+					}
+					rowList = [];
+					rowPlacements.set(directState.cursorRow, rowList);
+				}
+				rowList.push({ id: runId, p });
 			}
 			runLength = 0;
 		};
@@ -357,14 +399,55 @@ export function createDirectRewriter(): (chunk: string) => string {
 				}
 				flushRun();
 				const sequence = text.slice(i, end);
-				if (sequence.endsWith("m") && sequence.startsWith("\x1b[")) {
-					fg = sgrForeground(sequence.slice(2, -1), fg);
+				let extraDelete = "";
+				if (sequence.startsWith("\x1b[")) {
+					const final = sequence[sequence.length - 1];
+					const params = sequence.slice(2, -1);
+					if (final === "m") {
+						fg = sgrForeground(params, fg);
+					} else if (params === "" || /^[\d;]+$/.test(params)) {
+						if (final === "H" || final === "f") {
+							directState.cursorRow = Math.max(1, Number(params.split(";")[0] || "1"));
+						} else if (final === "d") {
+							directState.cursorRow = Math.max(1, Number(params || "1"));
+						} else if (final === "A") {
+							directState.cursorRow = Math.max(1, directState.cursorRow - Math.max(1, Number(params || "1")));
+						} else if (final === "B") {
+							directState.cursorRow += Math.max(1, Number(params || "1"));
+						} else if (final === "K" && params === "2") {
+							extraDelete = clearRowPlacements(directState.cursorRow);
+						} else if (final === "J") {
+							if (params === "2" || params === "3") {
+								if (rowPlacements.size > 0) extraDelete = "\x1b_Ga=d,d=a,q=2\x1b\\";
+								noteReset(sequence, undefined);
+								rowPlacements.clear();
+							} else if (params === "" || params === "0") {
+								for (const r of [...rowPlacements.keys()]) {
+									if (r >= directState.cursorRow) extraDelete += clearRowPlacements(r);
+								}
+							}
+						}
+					}
 				} else {
 					RESET.lastIndex = 0;
 					const m = RESET.exec(sequence);
-					if (m && m.index === 0 && m[0].length === sequence.length) noteReset(m[0], m[1]);
+					if (m && m.index === 0 && m[0].length === sequence.length && noteReset(m[0], m[1])) {
+						const controls = m[1];
+						if (controls === undefined) {
+							rowPlacements.clear();
+							directState.cursorRow = 1;
+						} else {
+							const idMatch = /(?:^|,)i=(\d+)/.exec(controls);
+							const dMatch = /(?:^|,)d=([^,]+)/.exec(controls);
+							if ((dMatch?.[1] === "i" || dMatch?.[1] === "I") && idMatch) {
+								dropImagePlacements(Number(idMatch[1]));
+							} else {
+								rowPlacements.clear();
+							}
+						}
+					}
 				}
-				out += sequence;
+				out += sequence + extraDelete;
 				i = end;
 				continue;
 			}
@@ -413,7 +496,11 @@ export function createDirectRewriter(): (chunk: string) => string {
 			if (until === i) until = i + 1;
 			// Keep a trailing high surrogate for the next round (see above).
 			if (until === text.length && until - 1 > i && isHighSurrogate(text.charCodeAt(until - 1))) until--;
-			out += text.slice(i, until);
+			const plain = text.slice(i, until);
+			for (let k = 0; k < plain.length; k++) {
+				if (plain.charCodeAt(k) === 0x0a) directState.cursorRow++;
+			}
+			out += plain;
 			i = until;
 		}
 		flushRun();
@@ -488,12 +575,25 @@ interface FrameHookRecord {
 
 type HookedTerminal = WritableTerminal & { [FRAME_HOOK]?: FrameHookRecord };
 
+/** True when upgrading across /reload from an older module that had sent direct images without shared row tracking. */
+export function needsDirectPlacementReset(mode: ImageMode = imageMode()): boolean {
+	return mode === "direct" && kittyStore.direct === undefined && sent.size > 0;
+}
+
 /** Wrap pi's terminal writer so images travel with the frames that show them. Returns an uninstaller. */
 export function installFrameHook(terminal: WritableTerminal, mode: ImageMode = imageMode()): () => void {
 	const target = terminal as HookedTerminal;
 	const original = target[FRAME_HOOK]?.original ?? target.write;
 	let carry = "";
-	const rewrite = mode === "direct" ? createDirectRewriter() : undefined;
+	let rewrite: ((chunk: string) => string) | undefined;
+	if (mode === "direct") {
+		const hadDirect = kittyStore.direct !== undefined;
+		const directState = (kittyStore.direct ??= createDirectState());
+		if (!hadDirect && sent.size > 0) {
+			original.call(terminal, "\x1b_Ga=d,d=a,q=2\x1b\\");
+		}
+		rewrite = createDirectRewriter(directState);
+	}
 	const hook = function (this: unknown, data: string) {
 		let out = data;
 		if (typeof data === "string" && data.length > 0) {
@@ -590,6 +690,10 @@ export function forgetImages(): void {
 	sent.clear();
 	placed.clear();
 	registry.clear();
+	if (kittyStore.direct) {
+		kittyStore.direct.rowPlacements.clear();
+		kittyStore.direct.cursorRow = 1;
+	}
 }
 
 /** Free every image this process sent (terminal side) and forget them (explicit cache clear). */

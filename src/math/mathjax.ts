@@ -31,11 +31,13 @@ export interface RasterRequest {
 	/** Force the result into this many rows (1 for inline formulas). */
 	maxRows: number;
 	fitRows?: boolean;
+	/** Multiplier on DEFAULT_EX_TO_CELL (default 1). */
+	scale?: number;
 }
 
 export class MathError extends Error {}
 
-const EX_TO_CELL = 0.5;
+export const DEFAULT_EX_TO_CELL = 0.36;
 const MAX_CANVAS = 4096;
 const BLEED = 1;
 
@@ -234,7 +236,7 @@ export function rasterize(req: RasterRequest): Raster {
 	const maxH = req.maxRows * cellH - BLEED * 2;
 	if (maxW <= 0 || maxH <= 0) throw new MathError("no room");
 
-	const base = cellH * EX_TO_CELL;
+	const base = cellH * DEFAULT_EX_TO_CELL * (req.scale ?? 1);
 	let pxPerEx = Math.min(base, maxW / widthEx);
 	if (req.fitRows) pxPerEx = Math.min(pxPerEx, maxH / heightEx);
 	// Shrinking below ~55% makes formulas unreadable: prefer the text fallback.
